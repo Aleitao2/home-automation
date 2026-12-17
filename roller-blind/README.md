@@ -114,6 +114,32 @@ At 200 RPM the motor moves the chain at about 11 mm/s.
 | M3 heat-set inserts + M3 screws (end caps) | 8 + 8 |
 | 683ZZ bearings (second-stage planets) | 6 |
 
+## 3D-printed parts
+
+The files are in [`stl/`](stl). One complete build needs **23 pieces**:
+
+| File | Print | What it is |
+|---|---|---|
+| [`gearbox-housing.stl`](stl/gearbox-housing.stl) | 1 | Gearbox body with the 32-tooth ring for both stages |
+| [`motor-sun-gear.stl`](stl/motor-sun-gear.stl) | 1 | 8-tooth gear on the motor shaft, with the grub screw and nut pocket |
+| [`intermediate-carrier.stl`](stl/intermediate-carrier.stl) | 1 | Holds the first-stage planets; its 8-tooth gear drives the second stage |
+| [`output-carrier.stl`](stl/output-carrier.stl) | 1 | Holds the second-stage planets and the M5 output bolt |
+| [`planet-gear.stl`](stl/planet-gear.stl) | **6** | 12-tooth planets, 3 per stage |
+| [`planet-bushing-a.stl`](stl/planet-bushing-a.stl) | **3** | First-stage planets, deep side of the bore |
+| [`planet-bushing-b.stl`](stl/planet-bushing-b.stl) | **3** | First-stage planets, shallow side of the bore |
+| [`chain-pulley-half-1.stl`](stl/chain-pulley-half-1.stl) | 1 | Chain wheel, first half |
+| [`chain-pulley-half-2.stl`](stl/chain-pulley-half-2.stl) | 1 | Chain wheel, second half |
+| [`front-cap.stl`](stl/front-cap.stl) | 1 | End cap on the chain wheel side |
+| [`rear-cap.stl`](stl/rear-cap.stl) | 1 | End cap on the motor side |
+| [`esp32-driver-holder.stl`](stl/esp32-driver-holder.stl) | 1 | Holder for the ESP32 and the driver |
+| [`hall-sensor-base.stl`](stl/hall-sensor-base.stl) | 1 | Base of the limit sensor case |
+| [`hall-sensor-cover.stl`](stl/hall-sensor-cover.stl) | 1 | Cover of the limit sensor case |
+
+The second-stage planets run on 683ZZ bearings, so they don't need bushings.
+
+**Not here yet:** the main housing (95.5 mm long) that the gearbox, motor and both end caps fit into. The wall mounting plate is in
+the [original model](https://makerworld.com/en/models/109868).
+
 **Printing:** PETG or ASA, not PLA, because a sunny window can go above 50 °C. Housing at 0.2 mm layers, gears at
 0.12–0.16 mm, at least 4 perimeters. Print one planet, one bushing and one insert hole first to check the fit.
 
@@ -134,4 +160,5 @@ A broken sensor wire reads as "no magnet", so the limit switch **won't** stop th
 ## Credits
 
 Based on [MakerWorld model 109868](https://makerworld.com/en/models/109868) (CC BY-NC-SA 4.0), a chain-driven blind controller
-for ESP8266 and Tasmota. The gearbox, housing and firmware are different here. The modified 3D files aren't in this repo yet.
+for ESP8266 and Tasmota. The planet gear, both chain pulley halves and the front cap come from that model. The other parts are modified or new, and the
+firmware is new. Everything in `stl/` is shared under the same [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) license.
