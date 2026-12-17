@@ -1,8 +1,8 @@
-# Home Automation — ESPHome devices
+# Home Automation — ESPHome and Zigbee devices
 
 ![ESPHome](https://img.shields.io/badge/ESPHome-devices-000000) ![ESP32](https://img.shields.io/badge/ESP32-esp32dev-blue)
 
-ESPHome firmware for my Home Assistant devices. Secrets are referenced with `!secret`
+ESPHome and custom Zigbee firmware for my Home Assistant devices. Secrets are referenced with `!secret`
 and live in a `secrets.yaml` that is not part of this repo (see `esphome/secrets.example.yaml`).
 
 ## ESPHome devices
@@ -36,7 +36,16 @@ An **ESP32** and a **NEMA 17** stepper pull the bead chain of an ordinary roller
 ### Filament RFID reader
 The reader and its 3D-printer / AMS automations live in the [bambu-ams-rfid](https://github.com/Aleitao2/bambu-ams-rfid) repo.
 
+## Zigbee devices
+
+### [UZ-1T Sensor with OLED Display](zigbee/uz1t-oled-sensor)
+Custom firmware for a **Tuya UZ-1T** (TS0201, Telink TLSR8258) temperature/humidity sensor, based on [pvvx/ZigbeeTLc](https://github.com/pvvx/ZigbeeTLc).
+- Added **SSD1306 128×64 OLED** with a custom driver: temperature, humidity and network status, with hot-plug
+- **ZHA** quirk for display on/off, offsets, measurement interval and °C/°F
+- Source, ready-made images and build steps; updates over Zigbee OTA
+
 ## Credits
 Air-conditioner config based on [smlight-dev/slwf-01pro](https://github.com/smlight-dev/slwf-01pro).
 
 The roller blind mechanics are a modified version of [MakerWorld model 109868](https://makerworld.com/en/models/109868) (CC BY-NC-SA 4.0).
+UZ-1T firmware based on [pvvx/ZigbeeTLc](https://github.com/pvvx/ZigbeeTLc).
