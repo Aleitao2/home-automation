@@ -11,9 +11,9 @@ Firmware: [`esphome/roller-blind.yaml`](../esphome/roller-blind.yaml)
 **Status:** the motor lifts and lowers the blind. The limit switch is in the firmware but hasn't been tested on the
 blind yet. The firmware doesn't track position, so Home Assistant gets buttons, not a cover with a percentage.
 
-<!-- Photos: put them in roller-blind/images/ and add lines like this one:
-<img src="images/installed.jpg" width="520" alt="Motorized roller blind installed">
--->
+<img src="images/case.jpg" width="380" alt="Motorized roller blind unit on the wall, with the bead chain around its pulley and a push button on the front">
+
+*The unit on the wall, with the rear cap off: the motor and the electronics are on the right.*
 
 ## Features
 
@@ -45,10 +45,21 @@ blind yet. The firmware doesn't track position, so Home Assistant gets buttons, 
 | Driver | HR4988SQ module (A4988 pin-compatible), `R100` sense resistors, with a heat sink above about 1 A |
 | Motor | NEMA 17 SL42STH34-1334A: 34 mm body, 1.33 A per phase, 2.1 Ω, about 0.22 N·m |
 | Supply | 24 V for the motor, with a 24 V → 5 V DC-DC converter for the ESP32 |
-| Limit switch | Digital Hall sensor, output LOW with the magnet there (A3144 type), and a magnet |
+| Limit switch | Digital Hall sensor, output LOW with the magnet there, and a magnet. Mine is the sensor board from an iRobot wheel motor |
 | Other | Push button, 100 µF capacitor (35 V or more), 10 kΩ resistor |
 
+<img src="images/motor.jpg" width="300" alt="NEMA 17 motor with the label SL42STH34-1334A"> <img src="images/hall-sensor.jpg" width="225" alt="Hall sensor board screwed to its 3D-printed base">
+
+*The motor, and the Hall sensor board on its printed base.*
+
+The Hall sensor must switch off again when the magnet leaves. Latching types, common in motors, stay on until they see the
+opposite pole, so they don't work as a limit switch here.
+
 ## Wiring
+
+<img src="images/electronics.jpg" width="420" alt="ESP32, driver with heat sink and DC-DC converter on the printed holder">
+
+*The ESP32, the driver with its heat sink, and the DC-DC converter on the printed holder.*
 
 | Driver pin | Connect to |
 |---|---|
@@ -99,7 +110,7 @@ this motor. This version has two 5:1 stages.
 - Module is about 1.155, with planet centres 11.55 mm from the axis.
 - **Planet spacing is 117° / 117° / 126°, not 120°.** With 8 + 32 teeth, three planets can't mesh at equal spacing: they bind.
 - The motor sun gear has an M3 grub screw on the shaft flat, so it can't slip.
-- The housing is 95.5 mm long, with M3 heat-set inserts for the end caps.
+- The main housing is 81 mm long, with M3 heat-set inserts for the end caps. The end of the motor sits inside the rear cap.
 
 At 200 RPM the motor moves the chain at about 11 mm/s.
 
@@ -116,10 +127,11 @@ At 200 RPM the motor moves the chain at about 11 mm/s.
 
 ## 3D-printed parts
 
-The files are in [`stl/`](stl). One complete build needs **23 pieces**:
+The files are in [`stl/`](stl). One complete build needs **24 pieces**:
 
 | File | Print | What it is |
 |---|---|---|
+| [`main-housing.stl`](stl/main-housing.stl) | 1 | The case: holds the gearbox, the motor and the push button |
 | [`gearbox-housing.stl`](stl/gearbox-housing.stl) | 1 | Gearbox body with the 32-tooth ring for both stages |
 | [`motor-sun-gear.stl`](stl/motor-sun-gear.stl) | 1 | 8-tooth gear on the motor shaft, with the grub screw and nut pocket |
 | [`intermediate-carrier.stl`](stl/intermediate-carrier.stl) | 1 | Holds the first-stage planets; its 8-tooth gear drives the second stage |
@@ -137,8 +149,7 @@ The files are in [`stl/`](stl). One complete build needs **23 pieces**:
 
 The second-stage planets run on 683ZZ bearings, so they don't need bushings.
 
-**Not here yet:** the main housing (95.5 mm long) that the gearbox, motor and both end caps fit into. The wall mounting plate is in
-the [original model](https://makerworld.com/en/models/109868).
+**Not here yet:** the cap of the push button. The wall mounting plate is in the [original model](https://makerworld.com/en/models/109868).
 
 **Printing:** PETG or ASA, not PLA, because a sunny window can go above 50 °C. Housing at 0.2 mm layers, gears at
 0.12–0.16 mm, at least 4 perimeters. Print one planet, one bushing and one insert hole first to check the fit.
