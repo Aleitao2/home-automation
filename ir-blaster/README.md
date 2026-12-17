@@ -8,13 +8,16 @@ Tuya firmware, so it works locally with Home Assistant. The original Wi-Fi modul
 It sends and learns IR codes, and it also **listens to the remotes in the room**: a button on any NEC remote
 can control something else in Home Assistant.
 
+| Before | After |
+|---|---|
+| <img src="images/before.jpg" width="360" alt="Original AVATTO S09 with its LCD clock"> | <img src="images/after.jpg" width="360" alt="The IR blaster with the colour screen"> |
+| Original S09, with its LCD | With the 1.54" colour screen |
+
+All the screens:
+
 ![Every screen of the IR blaster](images/screens.png)
 
 *Rendered preview, not a photo. The screen text is in Portuguese.*
-
-<!-- Photos: put them in ir-blaster/images/ and add lines like this one:
-<img src="images/finished.jpg" width="520" alt="IR blaster with the colour screen">
--->
 
 ## Features
 
