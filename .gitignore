@@ -1,2 +1,6 @@
 secrets.yaml
 .esphome/
+*.bin
+*.uf2
+*.log
+__pycache__/

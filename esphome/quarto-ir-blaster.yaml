@@ -1,0 +1,649 @@
+# Quarto IR Blaster: AVATTO S09 (Wi-Fi IR remote + temperature/humidity + LCD clock), ex-Tuya,
+# with an added 1.54" ST7789 IPS 240x240 colour screen. Wiring, flashing and usage: ../ir-blaster/README.md
+#
+# Hardware:
+#   Wi-Fi module WB3S (BK7231T). A second chip ("TuyaMCU", 16-pin, label removed) runs the
+#   HT1621B LCD driver and the temp/humidity sensor (I2C), and talks to the WB3S over UART1:
+#     P11 / TX1 -> MCU pin 7        P10 / RX1 <- MCU pin 8        9600 baud
+#   P26 -> IR LED driver (send)     P8 <- IR receiver OUT (learn)
+#   P9  -> PCB status LED           P6 <- button (also wired to MCU pin 15: input only here)
+#
+# Screen wiring (7-pin module GND VCC SCL SDA RES DC BLK; no CS pin):
+#   SCL -> P14 (pad 4)    SDA -> P24 (pad 6)    DC -> P23 (pad 2)
+#   RES -> P1  (pad 12)   BLK -> P7  (pad 10, PWM dimming)
+#   VCC -> 5 V only if the module has its own 3.3 V regulator, else 3V3 (pad 8);  GND -> GND
+# ESPHome has no spi: on LibreTiny, so the screen uses the local component in components/st7789_bitbang
+# (bit-banged SPI, 8-bit colour buffer, only rows that changed are sent).
+#
+# Screens:
+#   Home         weather icon + outside temperature, date, big clock, room temperature and humidity.
+#   Learn        "Aponte o controle" + 30 s countdown, while "IR learn mode" is on
+#                (HA switch, or a short press on the S09 button).
+#   Learned      green check + protocol + code for 6 s; the code also goes to HA (sensor + event).
+#   Nothing read red X for 4 s when the 30 s run out.
+#   Sent         blue banner over the bottom half for 3 s whenever IR goes out, with the code if known.
+#
+# Tuya datapoints reported by the MCU:  101 temperature x0.1 °C   102 humidity %
+# (IR send/learn was done by the Wi-Fi module itself, so remote_* below replaces it.)
+
+substitutions:
+  device_name: quarto-ir-blaster
+  friendly_name: Quarto IR Blaster
+  weather_entity: weather.forecast_home  # your weather entity in HA
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+
+bk72xx:
+  board: wb3s
+
+# Serial logging off: UART1 belongs to the MCU, and we don't know what P0 (UART2 TX) is wired to.
+# Logs still reach the ESPHome dashboard / HA over Wi-Fi.
+logger:
+  level: DEBUG
+  baud_rate: 0
+
+api:
+  encryption:
+    key: !secret ir_blaster_api_encryption_key
+  actions:
+    # Send a Pronto hex code (what the learn event below gives you).
+    - action: send_pronto
+      variables:
+        code: string
+      then:
+        - lambda: 'id(sent_label) = "Pronto";'
+        - remote_transmitter.transmit_pronto:
+            data: !lambda "return code;"
+    # Send raw timings in µs (positive = mark, negative = space), e.g. converted from the old Tuya codes.
+    - action: send_raw
+      variables:
+        code: int[]
+        carrier_hz: int
+      then:
+        - lambda: 'id(sent_label) = str_sprintf("RAW %u pulsos", (unsigned) code.size());'
+        - remote_transmitter.transmit_raw:
+            code: !lambda "return code;"
+            carrier_frequency: !lambda "return carrier_hz;"
+    # Common protocols, for codes that decode cleanly.
+    - action: send_nec
+      variables:
+        address: int
+        command: int
+      then:
+        - lambda: 'id(sent_label) = str_sprintf("NEC %04X:%04X", address & 0xFFFF, command & 0xFFFF);'
+        - remote_transmitter.transmit_nec:
+            address: !lambda "return address;"
+            command: !lambda "return command;"
+
+# Encrypted OTA (ESPHome 2026.9+): uses the API key above.
+ota:
+  - platform: esphome
+    encryption:
+
+wifi:
+  networks:
+    - ssid: !secret wifi_ssid
+      password: !secret wifi_password
+      priority: 10
+    - ssid: !secret wifi_ssid_2
+      password: !secret wifi_password
+      priority: 0
+  # Fallback hotspot after 1 min without Wi-Fi: join it and open http://192.168.4.1 to set Wi-Fi.
+  ap:
+    ssid: Quarto-IR-Blaster Fallback
+    password: !secret ir_blaster_fallback_ap_password
+
+captive_portal:
+
+# Time for the LCD clock: the tuya component answers the MCU's time requests with this.
+time:
+  - platform: homeassistant
+    id: ha_time
+    timezone: America/Sao_Paulo
+  - platform: sntp
+    id: sntp_time
+    timezone: America/Sao_Paulo
+
+uart:
+  id: mcu_uart
+  tx_pin: P11
+  rx_pin: P10
+  baud_rate: 9600
+
+tuya:
+  uart_id: mcu_uart
+  time_id: ha_time
+
+# Screen state shared by the learn window, the send feedback and the display lambda.
+globals:
+  - id: scr_mode  # 0 home, 2 learned, 3 nothing read, 4 sent banner (learn window itself = ir_learn on)
+    type: int
+    initial_value: "0"
+  - id: scr_until  # millis() when modes 2-4 end
+    type: uint32_t
+    initial_value: "0"
+  - id: learn_started
+    type: uint32_t
+    initial_value: "0"
+  - id: learn_got  # a code arrived in this learn window
+    type: bool
+    initial_value: "false"
+  - id: learn_timed_out
+    type: bool
+    initial_value: "false"
+  - id: learn_proto  # "NEC", "Samsung", ... or "RAW"
+    type: std::string
+  - id: learn_code  # "C43B:FF00"; empty for RAW
+    type: std::string
+  - id: learn_pronto
+    type: std::string
+  - id: sent_label  # set by the send actions just before transmitting
+    type: std::string
+  - id: sent_shown  # what the "sent" banner shows
+    type: std::string
+  # Remote buttons outside the learn window
+  - id: rx_code  # last NEC code heard, "C43B:F50A"; empty once the button was let go
+    type: std::string
+  - id: rx_last  # millis() of its last frame
+    type: uint32_t
+    initial_value: "0"
+  - id: rx_repeats  # repeat frames since the press (one every 108 ms while held)
+    type: int
+    initial_value: "0"
+  - id: rx_mute_until  # the receiver hears our own sends: ignore codes until this millis()
+    type: uint32_t
+    initial_value: "0"
+
+sensor:
+  - platform: tuya
+    name: Temperature
+    id: temperature
+    sensor_datapoint: 101
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    filters:
+      - multiply: 0.1
+      - round: 1
+  - platform: tuya
+    name: Humidity
+    id: humidity
+    sensor_datapoint: 102
+    unit_of_measurement: "%"
+    device_class: humidity
+    state_class: measurement
+    accuracy_decimals: 0
+  - platform: wifi_signal
+    name: Wi-Fi signal
+    update_interval: 60s
+    entity_category: diagnostic
+  # Free RAM, to keep an eye on it with the 57.6 KB screen buffer.
+  - platform: debug
+    free:
+      name: Free heap
+  # Outside temperature for the top bar (Met.no). Read from HA, not shown as an entity.
+  - platform: homeassistant
+    id: outside_temp
+    entity_id: ${weather_entity}
+    attribute: temperature
+    internal: true
+
+text_sensor:
+  # The weather condition for the icon: sunny, partlycloudy, rainy, ...
+  - platform: homeassistant
+    id: weather_cond
+    entity_id: ${weather_entity}
+    internal: true
+  # Last code read in a learn window, e.g. "NEC C43B:FF00" (HA states stop at 255 characters,
+  # so the full Pronto code only travels in the esphome.quarto_ir_learned event).
+  - platform: template
+    name: Last IR code
+    id: last_ir_code
+    icon: mdi:remote
+
+binary_sensor:
+  - platform: status
+    name: Status
+  # The S09's only button. The MCU also sees this line, so never drive P6 as an output.
+  # A short press opens (or closes) the learn window.
+  - platform: gpio
+    name: Button
+    id: button
+    pin:
+      number: P6
+      mode: input_pullup
+      inverted: true
+    filters:
+      - delayed_on_off: 30ms
+    on_click:
+      min_length: 30ms
+      max_length: 1s
+      then:
+        - switch.toggle: ir_learn
+
+# PCB LED (P9; the MCU reports "status: pin 9", so the Wi-Fi side owns it, like the stock firmware).
+light:
+  - platform: monochromatic
+    name: Screen backlight
+    id: screen_backlight
+    icon: mdi:monitor
+    output: backlight_pwm
+    restore_mode: RESTORE_DEFAULT_ON
+  - platform: status_led
+    name: Status LED
+    id: status_light
+    icon: mdi:led-on
+    pin: P9
+    restore_mode: ALWAYS_OFF
+
+remote_transmitter:
+  id: ir_tx
+  pin: P26
+  carrier_duty_percent: 50%
+  # Every transmission (HA actions and the infrared entity) shows the "sent" banner.
+  on_transmit:
+    - lambda: |-
+        id(sent_shown) = id(sent_label).empty() ? std::string("via Home Assistant") : id(sent_label);
+        id(sent_label).clear();
+        if (!id(ir_learn).state) {
+          id(scr_mode) = 4;
+          id(scr_until) = millis() + 3000;
+        }
+        id(rx_code).clear();
+        id(rx_mute_until) = millis() + 2000;
+    - component.update: screen
+  on_complete:
+    - lambda: 'id(rx_mute_until) = millis() + 400;'
+
+# Learn window: the first frame wins; protocol triggers fill in the decoded form, on_pronto keeps
+# the full code, and ir_learn_finish reports both 150 ms later.
+# Outside it: every NEC button is sent to HA as the event esphome.quarto_ir_received
+# {code: "C43B:F50A", repeat: "0"}, and again with repeat 1, 2, 3... about every 0.3 s while it's held.
+# HA decides what a code means, with an automation on that event.
+remote_receiver:
+  id: ir_rx
+  pin:
+    number: P8
+    mode: input_pullup
+    inverted: true
+  tolerance: 25%
+  idle: 10ms
+  on_nec:
+    - lambda: |-
+        const std::string code = str_sprintf("%04X:%04X", x.address, x.command);
+        if (id(ir_learn).state) {
+          if (!id(learn_proto).empty()) return;
+          id(learn_proto) = "NEC";
+          id(learn_code) = code;
+          id(ir_learn_finish).execute();
+          return;
+        }
+        const uint32_t now = millis();
+        if ((int32_t) (now - id(rx_mute_until)) < 0) return;
+        id(rx_code) = code;
+        id(rx_last) = now;
+        id(rx_repeats) = 0;
+        id(ir_rx_report).execute(0);
+  # A held NEC button sends no full frames, only a 9 ms mark + 2.25 ms space + short mark every 108 ms.
+  # A normal tap already has one or two, so a hold starts at the 4th (~0.45 s), then counts every 3rd.
+  on_raw:
+    - lambda: |-
+        if (id(ir_learn).state || id(rx_code).empty() || x.size() < 2 || x.size() > 4) return;
+        if (x[0] < 7000 || x[0] > 11000 || x[1] > -1700 || x[1] < -2800) return;
+        const uint32_t now = millis();
+        if (now - id(rx_last) > 250) {
+          id(rx_code).clear();
+          return;
+        }
+        id(rx_last) = now;
+        id(rx_repeats)++;
+        if (id(rx_repeats) >= 4 && id(rx_repeats) % 3 == 1)
+          id(ir_rx_report).execute((id(rx_repeats) - 1) / 3);
+  on_samsung:
+    - lambda: |-
+        if (!id(ir_learn).state || !id(learn_proto).empty()) return;
+        id(learn_proto) = "Samsung";
+        id(learn_code) = str_sprintf("%08X", (uint32_t) x.data);
+        id(ir_learn_finish).execute();
+  on_sony:
+    - lambda: |-
+        if (!id(ir_learn).state || !id(learn_proto).empty()) return;
+        id(learn_proto) = "Sony";
+        id(learn_code) = str_sprintf("%X", x.data);
+        id(ir_learn_finish).execute();
+  on_lg:
+    - lambda: |-
+        // 32 bits is a NEC frame that also fits LG's looser timings (the Wanbo remote): on_nec reports it
+        if (x.nbits == 32 || !id(ir_learn).state || !id(learn_proto).empty()) return;
+        id(learn_proto) = "LG";
+        id(learn_code) = str_sprintf("%08X", x.data);
+        id(ir_learn_finish).execute();
+  on_rc5:
+    - lambda: |-
+        if (!id(ir_learn).state || !id(learn_proto).empty()) return;
+        id(learn_proto) = "RC5";
+        id(learn_code) = str_sprintf("%02X:%02X", x.address, x.command);
+        id(ir_learn_finish).execute();
+  on_pronto:
+    - lambda: |-
+        if (!id(ir_learn).state || !id(learn_pronto).empty()) return;
+        id(learn_pronto) = x.data;
+        id(ir_learn_finish).execute();
+
+script:
+  # 30 s learn window.
+  - id: learn_timer
+    mode: restart
+    then:
+      - delay: 30s
+      - lambda: "id(learn_timed_out) = true;"
+      - switch.turn_off: ir_learn
+  # A remote button outside the learn window: n = 0 for the press, 1, 2, 3... while it's held.
+  - id: ir_rx_report
+    mode: restart
+    parameters:
+      n: int
+    then:
+      - homeassistant.event:
+          event: esphome.quarto_ir_received
+          data:
+            code: !lambda "return id(rx_code);"
+            repeat: !lambda "return to_string(n);"
+  # Report what the window caught: screen, "Last IR code" sensor, HA event.
+  - id: ir_learn_finish
+    mode: single
+    then:
+      - delay: 150ms
+      - lambda: |-
+          if (id(learn_proto).empty())
+            id(learn_proto) = "RAW";
+          id(last_ir_code).publish_state(id(learn_code).empty() ? id(learn_proto)
+                                                                 : id(learn_proto) + " " + id(learn_code));
+          id(learn_got) = true;
+          id(scr_mode) = 2;
+          id(scr_until) = millis() + 6000;
+      - homeassistant.event:
+          event: esphome.quarto_ir_learned
+          data:
+            format: pronto
+            code: !lambda "return id(learn_pronto);"
+            protocol: !lambda "return id(learn_proto);"
+            decoded: !lambda "return id(learn_code);"
+      - switch.turn_off: ir_learn
+
+# Learn window: from HA (this switch) or a short press on the S09 button. Turns itself off
+# after one code or 30 s.
+switch:
+  - platform: template
+    name: IR learn mode
+    id: ir_learn
+    icon: mdi:remote
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    on_turn_on:
+      - lambda: |-
+          id(learn_got) = false;
+          id(learn_timed_out) = false;
+          id(learn_proto).clear();
+          id(learn_code).clear();
+          id(learn_pronto).clear();
+          id(learn_started) = millis();
+      - script.execute: learn_timer
+      - component.update: screen
+    on_turn_off:
+      - script.stop: learn_timer
+      - lambda: |-
+          if (!id(learn_got) && id(learn_timed_out)) {
+            id(scr_mode) = 3;
+            id(scr_until) = millis() + 4000;
+          }
+      - component.update: screen
+
+# HA's new infrared entities (EXPERIMENTAL in ESPHome 2026.11): an emitter and a receiver.
+infrared:
+  - platform: ir_rf_proxy
+    name: IR emitter
+    id: ir_emitter
+    remote_transmitter_id: ir_tx
+  - platform: ir_rf_proxy
+    name: IR receiver
+    id: ir_receiver
+    remote_receiver_id: ir_rx
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [st7789_bitbang]
+
+debug:
+  update_interval: 60s
+
+output:
+  - platform: libretiny_pwm
+    id: backlight_pwm
+    pin: P7
+    frequency: 1000 Hz
+
+# Anti-aliased fonts (bpp > 1) only for the few glyphs that are big; text fonts use 2 bits.
+font:
+  - file: "gfonts://Roboto@500"
+    id: font_clock
+    size: 80
+    bpp: 4
+    glyphs: "0123456789:-"
+  - file: "gfonts://Roboto@500"
+    id: font_value
+    size: 40
+    bpp: 4
+    glyphs: "0123456789.-°%"
+  - file: "gfonts://Roboto@500"
+    id: font_code
+    size: 30
+    bpp: 4
+    glyphs: "0123456789ABCDEF:"
+  - file: "gfonts://Roboto@500"
+    id: font_text
+    size: 24
+    bpp: 2
+    glyphs: &text_glyphs
+      - " !%()+-./0123456789:?°"
+      - "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+      - "abcdefghijklmnopqrstuvwxyz"
+      - "áâãçéêíóôõúÓ"
+  - file: "gfonts://Roboto"
+    id: font_small
+    size: 18
+    bpp: 2
+    glyphs: *text_glyphs
+
+display:
+  - platform: st7789_bitbang
+    id: screen
+    clk_pin: P14
+    mosi_pin: P24
+    dc_pin: P23
+    reset_pin: P1
+    width: 240
+    height: 240
+    invert_colors: true
+    # rotation: 180   # if the screen ends up upside down in the case
+    update_interval: 1s
+    lambda: |-
+      // Colours picked to survive the 8-bit (RGB332) buffer: 3 bits red/green, 2 bits blue.
+      const Color WHITE(255, 255, 255), GREY(182, 182, 170), DIM(73, 73, 85), ORANGE(255, 146, 0),
+          BLUE(0, 146, 255), YELLOW(255, 219, 0), LIGHT(219, 219, 255), MID(146, 146, 170),
+          DARK(109, 109, 170), MOON(255, 255, 170), GREEN(36, 182, 85), RED(219, 36, 0),
+          HEADER(0, 73, 170), NAVY(0, 36, 85), LIGHTBLUE(146, 219, 255), INK(36, 36, 85), BLACK(0, 0, 0);
+      static const char *const WEEKDAY_NAMES[] = {"Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"};
+      const float RAD = 0.0174533f;
+      const uint32_t ms = millis();
+      if (id(scr_mode) != 0 && (int32_t) (ms - id(scr_until)) >= 0)
+        id(scr_mode) = 0;
+
+      // ---- drawing helpers ----
+      auto thick = [&](int x1, int y1, int x2, int y2, int w, Color c) {
+        const bool flat = abs(x2 - x1) > abs(y2 - y1);
+        for (int o = -(w / 2); o < w - w / 2; o++) {
+          if (flat) it.line(x1, y1 + o, x2, y2 + o, c);
+          else it.line(x1 + o, y1, x2 + o, y2, c);
+        }
+      };
+      auto arc = [&](int cx, int cy, int r, int a0, int a1, Color c) {  // 2 px thick, degrees, 0 = right, clockwise
+        for (int a = a0; a <= a1; a += 2)
+          for (int k = 0; k < 2; k++)
+            it.draw_pixel_at(cx + (int) lroundf((r + k) * cosf(a * RAD)), cy + (int) lroundf((r + k) * sinf(a * RAD)), c);
+      };
+      auto cloud = [&](int cx, int cy, Color c) {
+        it.filled_circle(cx - 8, cy + 2, 7, c);
+        it.filled_circle(cx + 1, cy - 3, 9, c);
+        it.filled_circle(cx + 9, cy + 2, 7, c);
+        it.filled_rectangle(cx - 8, cy + 2, 17, 8, c);
+      };
+      auto sun = [&](int cx, int cy, int r) {
+        it.filled_circle(cx, cy, r, YELLOW);
+        for (int i = 0; i < 8; i++) {
+          const float t = i * 45 * RAD;
+          thick(cx + (int) lroundf((r + 3) * cosf(t)), cy + (int) lroundf((r + 3) * sinf(t)),
+                cx + (int) lroundf((r + 6) * cosf(t)), cy + (int) lroundf((r + 6) * sinf(t)), 2, YELLOW);
+        }
+      };
+      auto drops = [&](int cx, int y, int n, int len) {
+        for (int i = 0; i < n; i++) {
+          const int x = cx - (n - 1) * 4 + i * 8;
+          thick(x + 2, y, x - 1, y + len, 2, BLUE);
+        }
+      };
+      auto weather_icon = [&](int cx, int cy, const std::string &w) {
+        if (w == "sunny") {
+          sun(cx, cy, 8);
+        } else if (w == "clear-night") {
+          it.filled_circle(cx, cy, 10, MOON);
+          it.filled_circle(cx + 5, cy - 4, 9, BLACK);
+        } else if (w == "partlycloudy") {
+          sun(cx - 6, cy - 6, 6);
+          cloud(cx + 3, cy + 4, LIGHT);
+        } else if (w == "cloudy") {
+          cloud(cx - 4, cy - 3, MID);
+          cloud(cx + 3, cy + 3, LIGHT);
+        } else if (w == "rainy") {
+          cloud(cx, cy - 5, MID);
+          drops(cx, cy + 8, 3, 6);
+        } else if (w == "pouring") {
+          cloud(cx, cy - 5, DARK);
+          drops(cx, cy + 7, 4, 9);
+        } else if (w == "lightning" || w == "lightning-rainy") {
+          cloud(cx, cy - 5, DARK);
+          it.filled_triangle(cx + 3, cy + 3, cx - 5, cy + 12, cx + 1, cy + 12, YELLOW);
+          it.filled_triangle(cx - 1, cy + 11, cx + 5, cy + 11, cx - 4, cy + 21, YELLOW);
+          if (w == "lightning-rainy") {
+            thick(cx - 9, cy + 8, cx - 12, cy + 14, 2, BLUE);
+            thick(cx + 13, cy + 8, cx + 10, cy + 14, 2, BLUE);
+          }
+        } else if (w == "snowy" || w == "snowy-rainy" || w == "hail") {
+          cloud(cx, cy - 5, MID);
+          for (int i = 0; i < 3; i++)
+            it.filled_circle(cx - 8 + i * 8, cy + 10 + (i % 2) * 5, 2, WHITE);
+        } else if (w == "fog") {
+          thick(cx - 14, cy - 6, cx + 14, cy - 6, 3, MID);
+          thick(cx - 10, cy, cx + 16, cy, 3, MID);
+          thick(cx - 14, cy + 6, cx + 10, cy + 6, 3, MID);
+        } else if (w == "windy" || w == "windy-variant") {
+          thick(cx - 15, cy - 6, cx + 10, cy - 6, 2, LIGHT);
+          thick(cx - 10, cy, cx + 15, cy, 2, LIGHT);
+          thick(cx - 15, cy + 6, cx + 5, cy + 6, 2, LIGHT);
+        } else {
+          it.print(cx, cy, id(font_text), DIM, TextAlign::CENTER, "?");
+        }
+      };
+
+      it.fill(BLACK);
+
+      // ---- learn window: "point the remote" + countdown ----
+      if (id(ir_learn).state) {
+        int left = 30 - (int) ((ms - id(learn_started)) / 1000);
+        if (left < 0) left = 0;
+        it.filled_rectangle(0, 0, 240, 40, HEADER);
+        it.print(120, 28, id(font_text), WHITE, TextAlign::BASELINE_CENTER, "Modo aprender", HEADER);
+        // remote control, IR LED at the top, waves pulsing 1-2-3
+        it.filled_rectangle(104, 84, 32, 42, MID);
+        it.filled_rectangle(108, 80, 24, 50, MID);
+        it.filled_circle(108, 84, 4, MID);
+        it.filled_circle(131, 84, 4, MID);
+        it.filled_circle(108, 125, 4, MID);
+        it.filled_circle(131, 125, 4, MID);
+        it.filled_rectangle(116, 76, 8, 5, DIM);
+        it.filled_circle(120, 92, 4, RED);
+        for (int r = 0; r < 3; r++)
+          for (int c = 0; c < 3; c++)
+            it.filled_circle(112 + c * 8, 104 + r * 8, 2, INK);
+        const int waves = 1 + (int) ((ms / 1000) % 3);
+        for (int i = 0; i < waves; i++)
+          arc(120, 74, 10 + i * 7, 230, 310, BLUE);
+        it.print(120, 160, id(font_text), WHITE, TextAlign::BASELINE_CENTER, "Aponte o controle");
+        it.print(120, 184, id(font_small), GREY, TextAlign::BASELINE_CENTER, "e aperte um botão");
+        it.rectangle(20, 200, 200, 12, DIM);
+        it.filled_rectangle(22, 202, 196 * left / 30, 8, BLUE);
+        it.printf(120, 234, id(font_small), GREY, TextAlign::BASELINE_CENTER, "%d s", left);
+        return;
+      }
+
+      // ---- code learned ----
+      if (id(scr_mode) == 2) {
+        it.filled_circle(120, 66, 34, GREEN);
+        thick(104, 66, 115, 78, 5, WHITE);
+        thick(115, 78, 137, 54, 5, WHITE);
+        it.print(120, 132, id(font_text), WHITE, TextAlign::BASELINE_CENTER, "Código recebido");
+        it.print(120, 158, id(font_small), LIGHTBLUE, TextAlign::BASELINE_CENTER, id(learn_proto).c_str());
+        if (!id(learn_code).empty())
+          it.print(120, 196, id(font_code), WHITE, TextAlign::BASELINE_CENTER, id(learn_code).c_str());
+        else
+          it.print(120, 192, id(font_small), WHITE, TextAlign::BASELINE_CENTER, "sinal bruto (Pronto)");
+        it.print(120, 228, id(font_small), GREY, TextAlign::BASELINE_CENTER, "salvo no Home Assistant");
+        return;
+      }
+
+      // ---- learn window ran out ----
+      if (id(scr_mode) == 3) {
+        it.filled_circle(120, 66, 34, RED);
+        thick(106, 52, 134, 80, 5, WHITE);
+        thick(134, 52, 106, 80, 5, WHITE);
+        it.print(120, 136, id(font_text), WHITE, TextAlign::BASELINE_CENTER, "Nada recebido");
+        it.print(120, 168, id(font_small), GREY, TextAlign::BASELINE_CENTER, "aproxime o controle");
+        it.print(120, 192, id(font_small), GREY, TextAlign::BASELINE_CENTER, "e tente de novo");
+        return;
+      }
+
+      // ---- home: weather, date, clock, room ----
+      if (id(weather_cond).has_state())
+        weather_icon(28, 22, id(weather_cond).state);
+      if (id(outside_temp).has_state() && !std::isnan(id(outside_temp).state))
+        it.printf(54, 22, id(font_text), WHITE, TextAlign::CENTER_LEFT, "%.0f°", id(outside_temp).state);
+      auto now = id(ha_time).now();
+      if (now.is_valid()) {
+        it.printf(232, 22, id(font_text), GREY, TextAlign::CENTER_RIGHT, "%s %02d/%02d",
+                  WEEKDAY_NAMES[now.day_of_week - 1], now.day_of_month, now.month);
+        it.strftime(120, 124, id(font_clock), WHITE, TextAlign::BASELINE_CENTER, "%H:%M", now);
+      } else {
+        it.print(120, 124, id(font_clock), DIM, TextAlign::BASELINE_CENTER, "--:--");
+      }
+
+      if (id(scr_mode) == 4) {
+        // IR sent: banner over the bottom half
+        it.filled_rectangle(0, 148, 240, 92, NAVY);
+        it.filled_circle(26, 194, 5, ORANGE);
+        for (int i = 0; i < 3; i++)
+          arc(26, 194, 10 + i * 6, -45, 45, ORANGE);
+        it.print(60, 186, id(font_text), WHITE, TextAlign::BASELINE_LEFT, "IR enviado", NAVY);
+        it.print(60, 214, id(font_small), LIGHTBLUE, TextAlign::BASELINE_LEFT, id(sent_shown).c_str(), NAVY);
+        return;
+      }
+
+      it.horizontal_line(20, 142, 200, DIM);
+      if (id(temperature).has_state())
+        it.printf(62, 206, id(font_value), ORANGE, TextAlign::BASELINE_CENTER, "%.1f°", id(temperature).state);
+      if (id(humidity).has_state())
+        it.printf(178, 206, id(font_value), BLUE, TextAlign::BASELINE_CENTER, "%.0f%%", id(humidity).state);
