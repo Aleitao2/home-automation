@@ -1,0 +1,349 @@
+# Motorized roller blind: ESP32 + A4988-type driver (HR4988SQ) + NEMA 17.
+# Wiring, current limit and mechanics: ../roller-blind/README.md
+#
+# STEP pulses come from the ESP32's LEDC hardware (channel 0, GPIO25) instead of ESPHome's a4988
+# stepper, which sends at most one step per main loop, so Wi-Fi and Home Assistant traffic make the
+# step timing uneven. Here the step rate is exact whatever the ESP32 is doing; software only changes
+# the rate for the ramps. Position is not counted. The motor is always off at boot.
+#
+# LIMIT SWITCH: digital Hall sensor, output to GPIO18, LOW when the magnet is there (A3144 type).
+# Magnet arrives while moving = the pulses stop at once, then the shaft is released.
+# "Limit Direction" (in Home Assistant, saved in the ESP32) says which direction runs into the limit:
+#   Any:      the magnet stops a move in either direction, and nothing is blocked afterwards.
+#   Forward:  stops and blocks Forward only. Backward always works, to leave the limit.
+#   Backward: the same the other way around.
+
+substitutions:
+  # Full steps per turn x microsteps. 3200 = 1/16 step (MS1, MS2, MS3 all to 3V3).
+  # Quarter step (MS2 = 3V3, MS1 and MS3 open): "800". Nothing else needs to change.
+  steps_per_rev: "3200"
+  # Ramp, in motor RPM per second:
+  # 0 to 200 RPM in about 1.3 s, so it crosses the 60-150 RPM resonance band quickly.
+  accel_rpm_s: "150"
+  # Speed it starts from, and stops below, without a ramp.
+  start_rpm: "10"
+  # Hall sensor output. Must be a pin with an internal pull-up (not GPIO34 to 39).
+  pin_limit: GPIO18
+
+esphome:
+  name: roller-blind
+  friendly_name: Roller Blind
+  includes:
+    - <driver/ledc.h>
+  on_boot:
+    then:
+      # LEDC timer 0, 12-bit, 80 MHz APB clock: 20 Hz to 19.5 kHz. Pulses stay off until a move.
+      - lambda: |-
+          ledc_timer_config_t t{};
+          t.speed_mode = LEDC_HIGH_SPEED_MODE;
+          t.duty_resolution = LEDC_TIMER_12_BIT;
+          t.timer_num = LEDC_TIMER_0;
+          t.freq_hz = 1000;
+          t.clk_cfg = LEDC_USE_APB_CLK;
+          esp_err_t e1 = ledc_timer_config(&t);
+          ledc_channel_config_t c{};
+          c.gpio_num = 25;
+          c.speed_mode = LEDC_HIGH_SPEED_MODE;
+          c.channel = LEDC_CHANNEL_0;
+          c.timer_sel = LEDC_TIMER_0;
+          c.duty = 0;
+          c.hpoint = 0;
+          esp_err_t e2 = ledc_channel_config(&c);
+          ledc_stop(LEDC_HIGH_SPEED_MODE, LEDC_CHANNEL_0, 0);
+          if (e1 != ESP_OK || e2 != ESP_OK)
+            ESP_LOGE("blind", "LEDC setup failed: timer %d, channel %d", e1, e2);
+          else
+            ESP_LOGI("blind", "LEDC step generator ready on GPIO25");
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+    advanced:
+      # ESPHome leaves the LEDC driver out unless its ledc output is used.
+      include_builtin_idf_components:
+        - esp_driver_ledc
+
+logger:
+  level: INFO
+
+# Default reboot_timeout (15 min) kept on purpose: if HA disconnects for that long,
+# the ESP32 reboots and the motor stops.
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+# Encrypted OTA (ESPHome 2026.9+): uses the API key above, so no separate password.
+ota:
+  - platform: esphome
+    encryption:
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+globals:
+  # Direction of the last move (1 = Forward, -1 = Backward). The toggle button goes the
+  # other way. -1 at boot, so the first press goes Forward.
+  - id: last_dir
+    type: int
+    restore_value: no
+    initial_value: '-1'
+  # Step rates in steps/s (Hz). speed_hz = the slider; tgt_hz = where the ramp is going
+  # (0 = stop); cur_hz = what the LEDC sends now.
+  - id: speed_hz
+    type: float
+    restore_value: no
+    initial_value: '15.0f * ${steps_per_rev} / 60.0f'
+  - id: tgt_hz
+    type: float
+    restore_value: no
+    initial_value: '0.0f'
+  - id: cur_hz
+    type: float
+    restore_value: no
+    initial_value: '0.0f'
+  # From the Limit Direction select: 0 = Any, 1 = Forward, -1 = Backward (same signs as last_dir).
+  - id: limit_dir
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: pulsing
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+
+output:
+  # DIR: HIGH = Forward.
+  - platform: gpio
+    id: dir_out
+    pin: GPIO26
+  # ENABLE is active LOW, so inverted: ON = coils energized.
+  - platform: gpio
+    id: driver_enable
+    pin:
+      number: GPIO27
+      inverted: true
+
+interval:
+  # Ramp: moves cur_hz toward tgt_hz using the real time since the last run, so an uneven
+  # loop only makes the ramp a little coarser, never the steps uneven.
+  - interval: 10ms
+    then:
+      - lambda: |-
+          static uint32_t last_us = micros();
+          const uint32_t now = micros();
+          float dt = (now - last_us) * 1e-6f;
+          last_us = now;
+          if (dt > 0.05f) dt = 0.05f;
+          float cur = id(cur_hz);
+          const float tgt = id(tgt_hz);
+          if (cur == tgt) return;
+          const float acc = ${accel_rpm_s} * ${steps_per_rev} / 60.0f;
+          const float start = ${start_rpm} * ${steps_per_rev} / 60.0f;
+          if (tgt > cur) {
+            cur = (cur < start) ? std::min(start, tgt) : std::min(cur + acc * dt, tgt);
+          } else {
+            cur = std::max(cur - acc * dt, tgt);
+            if (tgt <= 0.0f && cur < start) cur = 0.0f;
+          }
+          id(cur_hz) = cur;
+          if (cur <= 0.0f) {
+            ledc_stop(LEDC_HIGH_SPEED_MODE, LEDC_CHANNEL_0, 0);
+            id(pulsing) = false;
+            return;
+          }
+          // 12-bit LEDC range on the 80 MHz clock.
+          const uint32_t hz = (uint32_t) std::min(std::max(cur, 20.0f), 19000.0f);
+          ledc_set_freq(LEDC_HIGH_SPEED_MODE, LEDC_TIMER_0, hz);
+          if (!id(pulsing)) {
+            ledc_set_duty(LEDC_HIGH_SPEED_MODE, LEDC_CHANNEL_0, 2048);  // 50 %
+            ledc_update_duty(LEDC_HIGH_SPEED_MODE, LEDC_CHANNEL_0);
+            id(pulsing) = true;
+          }
+
+script:
+  # Ramp down if needed, set the direction, energize, wait, ramp up. Running on until Stop.
+  # Pressing the direction it is already going just follows the slider.
+  # Refused (and stopped) if the magnet is at the sensor and this direction runs into the limit.
+  - id: spin
+    mode: restart
+    parameters:
+      dir: int
+    then:
+      - if:
+          condition:
+            lambda: 'return id(limit_sensor).state && id(limit_dir) == dir;'
+          then:
+            - logger.log:
+                level: WARN
+                format: "Move refused: already at the limit"
+            - script.execute: halt
+          else:
+            - script.stop: halt
+            - if:
+                condition:
+                  lambda: 'return id(cur_hz) > 0.0f && id(last_dir) == dir;'
+                then:
+                  - lambda: 'id(tgt_hz) = id(speed_hz);'
+                else:
+                  - lambda: |-
+                      id(last_dir) = dir;
+                      id(tgt_hz) = 0.0f;
+                  - wait_until:
+                      condition:
+                        lambda: 'return id(cur_hz) <= 0.0f;'
+                      timeout: 5s
+                  - lambda: |-
+                      if (dir > 0) id(dir_out).turn_on(); else id(dir_out).turn_off();
+                  - output.turn_on: driver_enable
+                  - delay: 300ms
+                  - lambda: 'id(tgt_hz) = id(speed_hz);'
+
+  # Ramps down (about 1.3 s from 200 RPM), then releases the shaft.
+  - id: halt
+    mode: restart
+    then:
+      - script.stop: spin
+      - lambda: 'id(tgt_hz) = 0.0f;'
+      - wait_until:
+          condition:
+            lambda: 'return id(cur_hz) <= 0.0f;'
+          timeout: 5s
+      # Should never be needed: force the pulses off if the ramp didn't finish.
+      - lambda: |-
+          ledc_stop(LEDC_HIGH_SPEED_MODE, LEDC_CHANNEL_0, 0);
+          id(pulsing) = false;
+          id(cur_hz) = 0.0f;
+      - delay: 100ms
+      - output.turn_off: driver_enable
+
+  # Limit reached: no ramp, the pulses stop now. halt then releases the shaft.
+  - id: limit_stop
+    mode: restart
+    then:
+      - lambda: |-
+          ledc_stop(LEDC_HIGH_SPEED_MODE, LEDC_CHANNEL_0, 0);
+          id(pulsing) = false;
+          id(cur_hz) = 0.0f;
+          id(tgt_hz) = 0.0f;
+          ESP_LOGW("blind", "Limit reached: motor stopped");
+      - script.execute: halt
+
+button:
+  - platform: template
+    name: "Forward"
+    icon: mdi:rotate-right
+    on_press:
+      - script.execute:
+          id: spin
+          dir: 1
+
+  - platform: template
+    name: "Backward"
+    icon: mdi:rotate-left
+    on_press:
+      - script.execute:
+          id: spin
+          dir: -1
+
+  - platform: template
+    name: "Stop"
+    icon: mdi:stop
+    on_press:
+      - script.execute: halt
+
+number:
+  - platform: template
+    name: "Speed"
+    id: speed_rpm
+    icon: mdi:speedometer
+    unit_of_measurement: RPM
+    mode: slider
+    min_value: 5
+    # With ESPHome's own stepper at 24 V, 300 RPM lost steps under load and 200 was the best.
+    # Higher speeds haven't been retested with the hardware pulses.
+    max_value: 200
+    step: 5
+    initial_value: 15
+    optimistic: true
+    # Changes the speed while running too (with the ramp).
+    set_action:
+      - lambda: |-
+          id(speed_hz) = x * ${steps_per_rev} / 60.0f;
+          if (id(tgt_hz) > 0.0f) id(tgt_hz) = id(speed_hz);
+
+select:
+  - platform: template
+    name: "Limit Direction"
+    id: limit_direction
+    icon: mdi:arrow-collapse-up
+    entity_category: config
+    options:
+      - "Any"
+      - "Forward"
+      - "Backward"
+    initial_option: "Any"
+    optimistic: true
+    restore_value: true
+    # Also runs at boot with the saved option.
+    on_value:
+      - lambda: 'id(limit_dir) = (i == 1) ? 1 : (i == 2) ? -1 : 0;'
+
+binary_sensor:
+  # Hall sensor: ON = magnet there. Works without Wi-Fi or HA. A broken wire reads as "no magnet",
+  # so the motor would not stop: test it with the magnet before trusting it.
+  - platform: gpio
+    name: "Limit Sensor"
+    id: limit_sensor
+    icon: mdi:magnet
+    pin:
+      number: ${pin_limit}
+      mode:
+        input: true
+        pullup: true
+      inverted: true
+    filters:
+      - delayed_on: 5ms
+      - delayed_off: 50ms
+    on_press:
+      - if:
+          condition:
+            lambda: |-
+              const bool moving = id(spin).is_running() || id(tgt_hz) > 0.0f || id(cur_hz) > 0.0f;
+              return moving && (id(limit_dir) == 0 || id(limit_dir) == id(last_dir));
+          then:
+            - script.execute: limit_stop
+
+  # Physical button: GPIO32 to GND, internal pull-up. Works without Wi-Fi or HA.
+  # Stopped: press = move the other way from the last move. Moving: press = Stop.
+  - platform: gpio
+    name: "Toggle Button"
+    id: toggle_button
+    pin:
+      number: GPIO32
+      mode:
+        input: true
+        pullup: true
+      inverted: true
+    filters:
+      - delayed_on: 30ms
+      - delayed_off: 30ms
+    on_press:
+      - if:
+          condition:
+            lambda: 'return id(spin).is_running() || id(tgt_hz) > 0.0f || id(cur_hz) > 0.0f;'
+          then:
+            - script.execute: halt
+          else:
+            - script.execute:
+                id: spin
+                # The other way from the last move, unless that runs into the limit.
+                dir: !lambda |-
+                  const int d = -id(last_dir);
+                  return (id(limit_sensor).state && id(limit_dir) == d) ? -d : d;
+
+  - platform: template
+    name: "Running"
+    device_class: running
+    lambda: 'return id(cur_hz) > 0.0f;'
