@@ -8,10 +8,6 @@ network status on the device, and still reports to Home Assistant over Zigbee.
 
 The firmware is [**pvvx/ZigbeeTLc**](https://github.com/pvvx/ZigbeeTLc) plus a new board target and an OLED driver.
 
-<!-- Photos: put them in docs/images/ at the root of the repo and add them here, for example:
-<img src="../../docs/images/uz1t-oled.jpg" width="520" alt="UZ-1T sensor with the OLED display">
--->
-
 ## What's in this folder
 
 | Path | What it is |
@@ -35,6 +31,7 @@ The firmware is [**pvvx/ZigbeeTLc**](https://github.com/pvvx/ZigbeeTLc) plus a n
 | Part | Details |
 |---|---|
 | Sensor | Tuya UZ-1T, Zigbee model `TS0201`, manufacturer `_TZ3000_dnpd6ayp`, powered by 2× AAA |
+| Board | `302010046-V2.0` |
 | Chip | Telink TLSR8258 |
 | Temperature / humidity | SHT30 |
 | Display | SSD1306 128×64 I²C OLED at address `0x3C` |
@@ -42,11 +39,15 @@ The firmware is [**pvvx/ZigbeeTLc**](https://github.com/pvvx/ZigbeeTLc) plus a n
 ### Wiring
 The OLED shares the I²C bus of the temperature sensor, so it needs no extra GPIOs.
 
+<img src="images/uz1t-board.jpg" width="640" alt="UZ-1T circuit board with wires soldered to the SDA, SCL and 3 V pads">
+
+*Green and blue: the I²C pads. The red wire on the left: the 3 V supply.*
+
 | OLED | UZ-1T |
 |---|---|
 | SCL | `PC3` |
 | SDA | `PD2` |
-| VCC | 3 V |
+| VCC | `3V0` |
 | GND | GND |
 
 **The SCL and SDA markings on the PCB are swapped.** Follow the chip pins, not the silkscreen.
