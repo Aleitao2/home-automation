@@ -20,6 +20,13 @@ A Tuya **AVATTO S09** IR remote (WB3S / **BK7231T**) converted to ESPHome, with 
 - 240×240 **ST7789** screen on a custom bit-banged display component, because ESPHome has no SPI on this chip
 - Firmware: [`esphome/quarto-ir-blaster.yaml`](esphome/quarto-ir-blaster.yaml). Wiring, flashing and usage: [`ir-blaster/`](ir-blaster)
 
+### [Tuya Bulbs → Local Lights](tuya-lights)
+Two cloud-only Tuya bulbs (CB2L module, **BK7231N**) converted to ESPHome.
+- **RGB + white bulb** with a daily brightness and colour-temperature rhythm that runs inside the bulb, even with Home Assistant down, and a saved power-on preset
+- **LED strip controller** built from the second bulb's module: a dimmable 12 V CCT strip on MOSFETs and a mains strip on a relay
+- Custom dashboard cards: a 24 h dial to edit the rhythm and a colour wheel
+- Firmware: [`quarto-bulb-1.yaml`](esphome/quarto-bulb-1.yaml), [`quarto-led-strip.yaml`](esphome/quarto-led-strip.yaml). Wiring, flashing and usage: [`tuya-lights/`](tuya-lights)
+
 ### [Air Conditioner](esphome/air-conditioner.yaml)
 Local control of a **Midea** split AC through an ESP32 on the UART service port (SMLIGHT SLWF-01Pro design, ported to ESP32).
 - `midea` climate platform: modes, fan speeds, presets, swing, outdoor temperature, power usage

@@ -1,0 +1,125 @@
+# LED strip controller built from the CB2L module (BK7231N) of a Tuya bulb.
+#   - CCT strip (12 V, 3 wires: common +12 V, cold -, warm -): daily light, dimmable, 2 low-side MOSFETs.
+#   - AC strip (mains): full-power light, switched by a relay. On/off only.
+# Two separate controls in HA: light.quarto_led_strip_cct and light.quarto_led_strip_ac.
+# Wiring and mains safety: ../tuya-lights/README.md
+#
+# CB2L pins. All 5 are PWM-capable; this config uses:
+#   P26 -> warm white MOSFET gate     P24 -> cold white MOSFET gate     P8 -> relay driver
+#   P7, P6 -> free (P7 is ready below as an optional push button)
+# Every MOSFET gate needs a 10 kOhm pull-down to GND, so nothing turns on while the chip boots.
+
+substitutions:
+  device_name: quarto-led-strip
+  friendly_name: Quarto LED Strip
+  # Check the strip's label; many 12 V CCT strips are 3000/6000 K or 2700/6500 K.
+  cold_kelvin: 6500 K
+  warm_kelvin: 2700 K
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+
+bk72xx:
+  board: cb2l
+
+logger:
+  level: INFO
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+# Encrypted OTA (ESPHome 2026.9+): uses the API key above.
+ota:
+  - platform: esphome
+    encryption:
+
+wifi:
+  networks:
+    - ssid: !secret wifi_ssid
+      password: !secret wifi_password
+      priority: 10
+    - ssid: !secret wifi_ssid_2
+      password: !secret wifi_password
+      priority: 0
+  # Fallback hotspot after 1 min without Wi-Fi: join it and open http://192.168.4.1 to set Wi-Fi.
+  ap:
+    ssid: Quarto-LED-Strip Fallback
+    password: !secret quarto_led_strip_fallback_ap_password
+
+captive_portal:
+
+output:
+  # 5 kHz like the bulb: no visible flicker, gentle enough for a MOSFET gate driven straight from the pin.
+  - platform: libretiny_pwm
+    id: out_cold_white
+    pin: P24   # if cold and warm come out swapped, swap these two pins
+    frequency: 5000 Hz
+  - platform: libretiny_pwm
+    id: out_warm_white
+    pin: P26
+    frequency: 5000 Hz
+  # Relay driver (transistor/MOSFET + coil, or a relay module). Active high.
+  # For a LOW-trigger relay module, add `inverted: true`.
+  - platform: gpio
+    id: out_ac_relay
+    pin: P8
+
+light:
+  # light.quarto_led_strip_cct: the daily light.
+  - platform: cwww
+    id: cct_strip
+    name: CCT
+    icon: mdi:led-strip-variant
+    cold_white: out_cold_white
+    warm_white: out_warm_white
+    cold_white_color_temperature: ${cold_kelvin}
+    warm_white_color_temperature: ${warm_kelvin}
+    # Total output stays the same while changing colour temperature (both channels never at 100 %
+    # together), so the 12 V supply and MOSFETs only ever carry one channel's worth of current.
+    constant_brightness: true
+    # Same softer curve as Quarto Bulb 1, so low levels still glow.
+    gamma_correct: 2.0
+    default_transition_length: 500ms
+    # Comes back as it was after a power cut (defaults to on if nothing was saved yet).
+    restore_mode: RESTORE_DEFAULT_ON
+
+  # light.quarto_led_strip_ac: full power, mains strip through the relay.
+  - platform: binary
+    id: ac_strip
+    name: AC
+    icon: mdi:led-strip
+    output: out_ac_relay
+    # Mains load: always OFF after a power cut or reboot. Turn it on on purpose.
+    restore_mode: ALWAYS_OFF
+
+binary_sensor:
+  - platform: status
+    name: Status
+  # Optional push button on P7 (to GND, internal pull-up). Short press: CCT on/off.
+  # Long press (>1 s): AC strip on/off. Uncomment if you fit a button to the case.
+  # - platform: gpio
+  #   id: case_button
+  #   internal: true
+  #   pin:
+  #     number: P7
+  #     mode: INPUT_PULLUP
+  #     inverted: true
+  #   filters:
+  #     - delayed_on: 30ms
+  #     - delayed_off: 30ms
+  #   on_click:
+  #     - min_length: 30ms
+  #       max_length: 800ms
+  #       then:
+  #         - light.toggle: cct_strip
+  #     - min_length: 1s
+  #       max_length: 5s
+  #       then:
+  #         - light.toggle: ac_strip
+
+sensor:
+  - platform: wifi_signal
+    name: Wi-Fi Signal
+    update_interval: 60s

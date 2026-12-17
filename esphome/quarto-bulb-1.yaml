@@ -1,0 +1,495 @@
+# Tuya RGBCW bulb (15 W, RGB + 2700-6500 K) running ESPHome instead of the Tuya firmware.
+# Module CB2L (BK7231N), plain PWM on every channel, no LED driver IC.
+# Pin map (from the bulb's own Tuya config), all active high:
+#   R = P8, G = P7, B = P6, cold white = P26, warm white = P24, PWM 5 kHz.
+# Hardware, flashing and how the rhythm works: ../tuya-lights/README.md
+#
+#   - Power-on preset: what the bulb shows when it gets power (wall switch, power cut). It only changes
+#     when "Save power-on state" is pressed; normal colour changes are NOT saved to flash.
+#   - Rhythm: schedule stored in the bulb (text entities), runs here even if Home Assistant is down.
+#     Modes: "Curve" (glides between points) or "Windows" (fixed level inside time windows).
+#     Any manual change of brightness/colour while it runs switches the rhythm off ("paused").
+#     It never turns the light on or off; it only sets the level while the light is on.
+#   - Helpers live in quarto_bulb_rhythm.h (same folder).
+
+esphome:
+  name: quarto-bulb-1
+  friendly_name: Quarto Bulb 1
+  includes:
+    - quarto_bulb_rhythm.h
+  on_boot:
+    # After globals (800) and the light (799) are set up, before Wi-Fi: show the saved preset
+    # straight away, so the bulb never flashes another level at power-on.
+    - priority: 700
+      then:
+        - lambda: |-
+            auto call = id(bulb).make_call();
+            call.set_state(true);
+            if (id(preset_mode) == 1) {
+              call.set_color_mode(esphome::light::ColorMode::RGB);
+              call.set_red(id(preset_r));
+              call.set_green(id(preset_g));
+              call.set_blue(id(preset_b));
+            } else {
+              call.set_color_mode(esphome::light::ColorMode::COLD_WARM_WHITE);
+              call.set_color_temperature(id(preset_ct));
+            }
+            call.set_brightness(id(preset_bri));
+            call.set_transition_length(0);
+            call.perform();
+        - script.execute: publish_preset
+    - priority: -100
+      then:
+        - lambda: |-
+            auto &rv = id(bulb).remote_values;
+            id(last_on) = rv.is_on();
+            id(last_mode) = (int) rv.get_color_mode();
+            id(last_bri) = rv.get_brightness();
+            id(last_ct) = rv.get_color_temperature();
+            id(last_r) = rv.get_red();
+            id(last_g) = rv.get_green();
+            id(last_b) = rv.get_blue();
+            id(boot_done) = true;
+            id(rhythm_status).publish_state(id(rhythm_enabled).state ? "Aguardando relógio" : "Desligado");
+
+bk72xx:
+  board: cb2l
+
+logger:
+  level: INFO
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+# Encrypted OTA (ESPHome 2026.9+): uses the API key above, so no separate password.
+ota:
+  - platform: esphome
+    encryption:
+
+wifi:
+  networks:
+    - ssid: !secret wifi_ssid
+      password: !secret wifi_password
+      priority: 10
+    - ssid: !secret wifi_ssid_2
+      password: !secret wifi_password
+      priority: 0
+  # Fallback hotspot if no network is reachable for 1 min: join "Quarto-Bulb-1 Fallback"
+  # and open http://192.168.4.1 to set Wi-Fi, so a Wi-Fi problem never needs the bulb opened again.
+  ap:
+    ssid: Quarto-Bulb-1 Fallback
+    password: !secret quarto_bulb_fallback_ap_password
+
+captive_portal:
+
+# Two clocks: SNTP keeps the rhythm working when HA is down, HA time when the internet is down.
+# Both set the same system clock. Change the time zone to yours.
+time:
+  - platform: sntp
+    id: sntp_clock
+    timezone: America/Sao_Paulo
+    servers:
+      - a.st1.ntp.br
+      - pool.ntp.org
+      - time.cloudflare.com
+    on_time_sync:
+      - script.execute: on_clock_sync
+  - platform: homeassistant
+    id: ha_clock
+    timezone: America/Sao_Paulo
+    on_time_sync:
+      - script.execute: on_clock_sync
+
+globals:
+  # --- power-on preset (saved to flash only by the "Save power-on state" button) ---
+  - id: preset_mode        # 0 = white (colour temperature), 1 = RGB
+    type: int
+    restore_value: true
+    initial_value: '0'
+  - id: preset_bri         # 0..1
+    type: float
+    restore_value: true
+    initial_value: '1.0'
+  - id: preset_ct          # mireds (370.37 = 2700 K)
+    type: float
+    restore_value: true
+    initial_value: '370.37'
+  - id: preset_r
+    type: float
+    restore_value: true
+    initial_value: '1.0'
+  - id: preset_g
+    type: float
+    restore_value: true
+    initial_value: '1.0'
+  - id: preset_b
+    type: float
+    restore_value: true
+    initial_value: '1.0'
+  # --- runtime only ---
+  - id: boot_done
+    type: bool
+    initial_value: 'false'
+  - id: rhythm_writing     # true while the rhythm itself is changing the light
+    type: bool
+    initial_value: 'false'
+  - id: paused_manual      # set when a manual change switches the rhythm off
+    type: bool
+    initial_value: 'false'
+  - id: clock_synced
+    type: bool
+    initial_value: 'false'
+  - id: active_window      # windows mode: index applied last (-1 none, -2 unknown/force)
+    type: int
+    initial_value: '-2'
+  - id: last_on
+    type: bool
+    initial_value: 'false'
+  - id: last_mode
+    type: int
+    initial_value: '0'
+  - id: last_bri
+    type: float
+    initial_value: '0'
+  - id: last_ct
+    type: float
+    initial_value: '0'
+  - id: last_r
+    type: float
+    initial_value: '0'
+  - id: last_g
+    type: float
+    initial_value: '0'
+  - id: last_b
+    type: float
+    initial_value: '0'
+
+output:
+  - platform: libretiny_pwm
+    id: out_red
+    pin: P8
+    frequency: 5000 Hz
+  - platform: libretiny_pwm
+    id: out_green
+    pin: P7
+    frequency: 5000 Hz
+  - platform: libretiny_pwm
+    id: out_blue
+    pin: P6
+    frequency: 5000 Hz
+  - platform: libretiny_pwm
+    id: out_cold_white
+    pin: P26
+    frequency: 5000 Hz
+  - platform: libretiny_pwm
+    id: out_warm_white
+    pin: P24
+    frequency: 5000 Hz
+
+light:
+  # Entity: light.quarto_bulb_1
+  - platform: rgbww
+    name: None
+    id: bulb
+    red: out_red
+    green: out_green
+    blue: out_blue
+    cold_white: out_cold_white
+    warm_white: out_warm_white
+    cold_white_color_temperature: 6500 K
+    warm_white_color_temperature: 2700 K
+    # RGB or white, never both at once (like the Tuya firmware). Keeps the 15 W supply and LEDs from overheating.
+    color_interlock: true
+    # Gentler curve than ESPHome's default 2.8, so low levels (5 % for the night rhythm) still glow
+    # instead of going almost dark. Raise it back towards 2.8 if the low end looks too bright.
+    gamma_correct: 2.0
+    # On at power-on, but NOT restored from the last state: on_boot applies the saved preset instead,
+    # so everyday colour changes never touch flash.
+    restore_mode: ALWAYS_ON
+    initial_state:
+      brightness: 100%
+      color_temperature: 2700 K
+    on_state:
+      - lambda: |-
+          auto &rv = id(bulb).remote_values;
+          bool on = rv.is_on();
+          int mode = (int) rv.get_color_mode();
+          float bri = rv.get_brightness(), ct = rv.get_color_temperature();
+          float r = rv.get_red(), g = rv.get_green(), b = rv.get_blue();
+          bool changed = fabsf(bri - id(last_bri)) > 0.004f || mode != id(last_mode) ||
+                         fabsf(ct - id(last_ct)) > 0.5f || fabsf(r - id(last_r)) > 0.004f ||
+                         fabsf(g - id(last_g)) > 0.004f || fabsf(b - id(last_b)) > 0.004f;
+          if (id(boot_done) && !id(rhythm_writing) && on) {
+            if (changed) {
+              // Someone set brightness/colour (HA, dashboard, voice...): pause the rhythm.
+              if (id(rhythm_enabled).state) {
+                ESP_LOGI("rhythm", "Manual change: rhythm paused");
+                id(paused_manual) = true;
+                id(rhythm_enabled).turn_off();
+              }
+            } else if (!id(last_on)) {
+              // Plain turn-on (no new values): let the rhythm set the level for this hour.
+              id(rhythm_turn_on).execute();
+            }
+          }
+          id(last_on) = on;
+          id(last_mode) = mode;
+          id(last_bri) = bri;
+          id(last_ct) = ct;
+          id(last_r) = r;
+          id(last_g) = g;
+          id(last_b) = b;
+
+script:
+  # Sets the light to the rhythm's level for "now". Never turns the light on.
+  #   transition_ms: fade length; force: in windows mode, re-apply even if the window didn't change.
+  - id: apply_rhythm
+    mode: queued
+    parameters:
+      transition_ms: int
+      force: bool
+    then:
+      - lambda: |-
+          auto set_status = [](const std::string &s) {
+            if (id(rhythm_status).state != s) id(rhythm_status).publish_state(s);
+          };
+          if (!id(rhythm_enabled).state) return;
+          auto t = id(sntp_clock).now();
+          if (!t.is_valid()) { set_status("Aguardando relógio"); return; }
+          auto idx_mode = id(rhythm_mode).active_index();
+          bool curve = !idx_mode.has_value() || *idx_mode == 0;
+          float m = t.hour * 60 + t.minute + t.second / 60.0f;
+          float bri = 0, cor = 0;
+          std::string label;
+          if (curve) {
+            std::vector<rhythm::Point> pts;
+            if (rhythm::parse_curve(id(rhythm_curve).state, pts) == 0) { set_status("Curva vazia"); return; }
+            rhythm::curve_at(pts, m, bri, cor);
+            label = "Curva";
+          } else {
+            std::vector<rhythm::Window> wins;
+            rhythm::parse_windows(id(rhythm_windows).state, wins);
+            int idx = rhythm::window_at(wins, (int) m);
+            if (idx < 0) {
+              id(active_window) = -1;
+              set_status("Janelas · fora de horário");
+              return;
+            }
+            if (!force && idx == id(active_window)) return;
+            id(active_window) = idx;
+            bri = wins[idx].bri;
+            cor = wins[idx].cor;
+            label = "Janela " + rhythm::hhmm(wins[idx].start) + "–" + rhythm::hhmm(wins[idx].end);
+          }
+          char buf[40];
+          snprintf(buf, sizeof(buf), " · %.0f%% · %.0f K", bri, rhythm::cor_to_kelvin(cor));
+          auto &rv = id(bulb).remote_values;
+          if (!rv.is_on()) { set_status(label + buf + " (apagada)"); return; }
+          float mireds = rhythm::cor_to_mireds(cor);
+          bool same = rv.get_color_mode() == esphome::light::ColorMode::COLD_WARM_WHITE &&
+                      fabsf(rv.get_brightness() * 100.0f - bri) < 0.3f &&
+                      fabsf(rv.get_color_temperature() - mireds) < 0.5f;
+          if (!same) {
+            auto call = id(bulb).make_call();
+            call.set_state(true);
+            call.set_color_mode(esphome::light::ColorMode::COLD_WARM_WHITE);
+            call.set_brightness(bri / 100.0f);
+            call.set_color_temperature(mireds);
+            call.set_transition_length(transition_ms);
+            id(rhythm_writing) = true;
+            call.perform();
+            id(rhythm_writing) = false;
+          }
+          set_status(label + buf);
+
+  # Plain turn-on while the rhythm runs: go to this hour's level quickly.
+  - id: rhythm_turn_on
+    mode: restart
+    then:
+      - delay: 50ms
+      - lambda: 'id(active_window) = -2;'
+      - script.execute:
+          id: apply_rhythm
+          transition_ms: 800
+          force: true
+
+  - id: on_clock_sync
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: 'return !id(clock_synced);'
+          then:
+            - lambda: |-
+                id(clock_synced) = true;
+                id(active_window) = -2;
+            - script.execute:
+                id: apply_rhythm
+                transition_ms: 2000
+                force: true
+
+  - id: publish_preset
+    then:
+      - lambda: |-
+          char buf[48];
+          if (id(preset_mode) == 1) {
+            snprintf(buf, sizeof(buf), "Cor %.0f%% · RGB %d,%d,%d", id(preset_bri) * 100.0f,
+                     (int) (id(preset_r) * 255), (int) (id(preset_g) * 255), (int) (id(preset_b) * 255));
+          } else {
+            snprintf(buf, sizeof(buf), "Branco %.0f%% · %.0f K", id(preset_bri) * 100.0f, 1000000.0f / id(preset_ct));
+          }
+          id(power_on_state).publish_state(buf);
+
+switch:
+  # switch.quarto_bulb_1_rhythm
+  - platform: template
+    id: rhythm_enabled
+    name: Rhythm
+    icon: mdi:sine-wave
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    on_turn_on:
+      - lambda: |-
+          id(paused_manual) = false;
+          id(active_window) = -2;
+          global_preferences->sync();
+      - script.execute:
+          id: apply_rhythm
+          transition_ms: 1500
+          force: true
+    on_turn_off:
+      - lambda: |-
+          if (id(boot_done)) {
+            id(rhythm_status).publish_state(id(paused_manual) ? "Pausado (mudança manual)" : "Desligado");
+            global_preferences->sync();
+          }
+
+select:
+  # select.quarto_bulb_1_rhythm_mode
+  - platform: template
+    id: rhythm_mode
+    name: Rhythm mode
+    icon: mdi:chart-bell-curve
+    optimistic: true
+    restore_value: true
+    options:
+      - Curve
+      - Windows
+    initial_option: Curve
+    on_value:
+      - lambda: |-
+          id(active_window) = -2;
+          if (id(boot_done)) global_preferences->sync();
+      - script.execute:
+          id: apply_rhythm
+          transition_ms: 1500
+          force: true
+
+text:
+  # text.quarto_bulb_1_rhythm_curve   "HHMM,bri,cor;..."  (cor: 0 = 2700 K warm, 100 = 6500 K cold)
+  - platform: template
+    id: rhythm_curve
+    name: Rhythm curve
+    icon: mdi:chart-bell-curve-cumulative
+    mode: text
+    max_length: 255
+    optimistic: true
+    restore_value: true
+    initial_value: "0700,60,70;1200,100,100;1800,60,35;2100,25,10;2300,5,0"
+    on_value:
+      - lambda: 'if (id(boot_done)) global_preferences->sync();'
+      - script.execute:
+          id: apply_rhythm
+          transition_ms: 1500
+          force: true
+  # text.quarto_bulb_1_rhythm_windows  "HHMM-HHMM,bri,cor;..."
+  - platform: template
+    id: rhythm_windows
+    name: Rhythm windows
+    icon: mdi:calendar-clock
+    mode: text
+    max_length: 255
+    optimistic: true
+    restore_value: true
+    initial_value: "1800-2200,5,5"
+    on_value:
+      - lambda: |-
+          id(active_window) = -2;
+          if (id(boot_done)) global_preferences->sync();
+      - script.execute:
+          id: apply_rhythm
+          transition_ms: 1500
+          force: true
+
+number:
+  # number.quarto_bulb_1_rhythm_fade  (windows mode: fade length when a window starts)
+  - platform: template
+    id: rhythm_fade
+    name: Rhythm fade
+    icon: mdi:transition
+    unit_of_measurement: min
+    min_value: 0
+    max_value: 60
+    step: 1
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 5
+
+button:
+  # button.quarto_bulb_1_save_power_on_state: current colour/brightness becomes the power-on preset.
+  - platform: template
+    name: Save power-on state
+    icon: mdi:content-save
+    on_press:
+      - lambda: |-
+          auto &rv = id(bulb).remote_values;
+          bool rgb = rv.get_color_mode() == esphome::light::ColorMode::RGB;
+          id(preset_mode) = rgb ? 1 : 0;
+          id(preset_bri) = rv.get_brightness() > 0.01f ? rv.get_brightness() : 0.01f;
+          id(preset_ct) = rv.get_color_temperature();
+          id(preset_r) = rv.get_red();
+          id(preset_g) = rv.get_green();
+          id(preset_b) = rv.get_blue();
+          global_preferences->sync();
+          ESP_LOGI("preset", "Power-on preset saved");
+      - script.execute: publish_preset
+
+binary_sensor:
+  - platform: status
+    name: Status
+
+sensor:
+  - platform: wifi_signal
+    name: Wi-Fi Signal
+    update_interval: 60s
+
+text_sensor:
+  # sensor.quarto_bulb_1_rhythm_status
+  - platform: template
+    id: rhythm_status
+    name: Rhythm status
+    icon: mdi:sine-wave
+  # sensor.quarto_bulb_1_power_on_state
+  - platform: template
+    id: power_on_state
+    name: Power-on state
+    icon: mdi:power-settings
+
+interval:
+  # Curve: glide continuously (each step fades over the 30 s until the next one).
+  # Windows: checks for a window change; fades over "Rhythm fade" minutes when one starts.
+  - interval: 30s
+    then:
+      - if:
+          condition:
+            switch.is_on: rhythm_enabled
+          then:
+            - script.execute:
+                id: apply_rhythm
+                transition_ms: !lambda |-
+                  auto i = id(rhythm_mode).active_index();
+                  bool curve = !i.has_value() || *i == 0;
+                  return curve ? 30000 : (int) (id(rhythm_fade).state * 60000.0f);
+                force: false
