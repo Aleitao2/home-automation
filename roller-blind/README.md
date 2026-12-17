@@ -1,6 +1,6 @@
 # Motorized Roller Blind
 
-![status](https://img.shields.io/badge/status-in%20progress-yellow) ![ESPHome](https://img.shields.io/badge/ESPHome-firmware-000000) ![ESP32](https://img.shields.io/badge/ESP32-esp32dev-blue)
+![status](https://img.shields.io/badge/status-working-brightgreen) ![ESPHome](https://img.shields.io/badge/ESPHome-firmware-000000) ![ESP32](https://img.shields.io/badge/ESP32-esp32dev-blue)
 
 Motorizes an ordinary bead-chain roller blind (2.0 m wide × 1.8 m tall) and controls it from Home Assistant.
 A NEMA 17 stepper pulls the blind's **own chain** through a 3D-printed **25:1 planetary gearbox**, so the blind
@@ -8,8 +8,8 @@ itself isn't modified.
 
 Firmware: [`esphome/roller-blind.yaml`](../esphome/roller-blind.yaml)
 
-**Status:** the motor lifts and lowers the blind. The limit switch is in the firmware but hasn't been tested on the
-blind yet. The firmware doesn't track position, so Home Assistant gets buttons, not a cover with a percentage.
+**Status:** working. The motor lifts and lowers the blind, and the limit switch stops it. The firmware doesn't track
+position, so Home Assistant gets buttons, not a cover with a percentage.
 
 <img src="images/case.jpg" width="380" alt="Motorized roller blind unit on the wall, with the bead chain around its pulley and a push button on the front">
 
@@ -52,8 +52,8 @@ blind yet. The firmware doesn't track position, so Home Assistant gets buttons, 
 
 *The motor, and the Hall sensor board on its printed base.*
 
-The Hall sensor must switch off again when the magnet leaves. Latching types, common in motors, stay on until they see the
-opposite pole, so they don't work as a limit switch here.
+If you use another Hall sensor, pick one that switches off again when the magnet leaves. Latching types stay on until they
+see the opposite pole, so they don't work as a limit switch here.
 
 ## Wiring
 
@@ -127,7 +127,7 @@ At 200 RPM the motor moves the chain at about 11 mm/s.
 
 ## 3D-printed parts
 
-The files are in [`stl/`](stl). One complete build needs **24 pieces**:
+The files are in [`stl/`](stl). One complete build needs **25 pieces**:
 
 | File | Print | What it is |
 |---|---|---|
@@ -143,13 +143,14 @@ The files are in [`stl/`](stl). One complete build needs **24 pieces**:
 | [`chain-pulley-half-2.stl`](stl/chain-pulley-half-2.stl) | 1 | Chain wheel, second half |
 | [`front-cap.stl`](stl/front-cap.stl) | 1 | End cap on the chain wheel side |
 | [`rear-cap.stl`](stl/rear-cap.stl) | 1 | End cap on the motor side |
+| [`button-cap.stl`](stl/button-cap.stl) | 1 | Cap of the push button, with the up/down arrows |
 | [`esp32-driver-holder.stl`](stl/esp32-driver-holder.stl) | 1 | Holder for the ESP32 and the driver |
 | [`hall-sensor-base.stl`](stl/hall-sensor-base.stl) | 1 | Base of the limit sensor case |
 | [`hall-sensor-cover.stl`](stl/hall-sensor-cover.stl) | 1 | Cover of the limit sensor case |
 
 The second-stage planets run on 683ZZ bearings, so they don't need bushings.
 
-**Not here yet:** the cap of the push button. The wall mounting plate is in the [original model](https://makerworld.com/en/models/109868).
+The wall mounting plate isn't included here: get it from the [original model](https://makerworld.com/en/models/109868).
 
 **Printing:** PETG or ASA, not PLA, because a sunny window can go above 50 °C. Housing at 0.2 mm layers, gears at
 0.12–0.16 mm, at least 4 perimeters. Print one planet, one bushing and one insert hole first to check the fit.
