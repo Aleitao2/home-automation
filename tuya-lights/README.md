@@ -12,10 +12,6 @@ locally from Home Assistant:
 
 For the dashboard there are two custom cards, a rhythm editor and a colour wheel: [`card/quarto-rhythm-card.js`](card/quarto-rhythm-card.js).
 
-<!-- Photos: put them in tuya-lights/images/ and add lines like this one:
-<img src="images/controller.jpg" width="520" alt="LED strip controller">
--->
-
 > ⚠️ **Mains voltage.** The power board inside these bulbs is usually **not isolated from mains**. Never connect a
 > USB-serial adapter or a PC while the bulb is on mains. Flash the module on its own, from a 3.3 V supply.
 
@@ -23,6 +19,10 @@ For the dashboard there are two custom cards, a rhythm editor and a colour wheel
 
 Both use the Tuya **CB2L** module with a Beken **BK7231N**, which ESPHome supports through its `bk72xx` platform.
 The bulb drives its LEDs with plain PWM, with no LED driver chip.
+
+| Power board with the CB2L module | LED board |
+|---|---|
+| <img src="images/bulb-power-board-cb2l.jpg" width="340" alt="Bulb power board with the white CB2L Wi-Fi module at the top"> | <img src="images/bulb-led-board.jpg" width="340" alt="Round LED board with RGB, cold white and warm white LEDs"> |
 
 | Pin | Bulb | LED strip controller |
 |---|---|---|
@@ -39,9 +39,13 @@ module or pin map, so check yours first.
 
 Tools: a 3.3 V USB-serial adapter (CH340 here) and [`ltchiptool`](https://github.com/libretiny-eu/ltchiptool).
 
-1. Take the module off the power board and solder wires to **RX1**, **TX1**, **CEN** and **GND**. A wire that only rests on a pad causes random dropouts.
-2. Power the module from a separate **3.3 V supply (≥ 500 mA)**. Wi-Fi current peaks are too much for the CH340's own 3.3 V output. Join the grounds.
-3. Back up the original firmware. When `ltchiptool` waits for the chip, pull CEN to GND briefly, or cut the module's power for a second:
+| CB2L wired for flashing | CH340 adapter (HW-597) |
+|---|---|
+| <img src="images/cb2l-uart-wiring.jpg" width="340" alt="Back of the CB2L module with wires on the UART and power pads and a capacitor across the supply"> | <img src="images/usb-serial-adapter.jpg" width="340" alt="CH340 USB-serial adapter"> |
+
+1. Take the module off the power board and solder wires to **RX1**, **TX1**, **3V3** and **GND**. The adapter's TX goes to RX1 and its RX to TX1. A wire that only rests on a pad causes random dropouts.
+2. Power the module from a separate **3.3 V supply (≥ 500 mA)**. Wi-Fi current peaks are too much for the CH340's own 3.3 V output. Join the grounds, and put a 100 µF capacitor across 3V3 and GND at the module.
+3. Back up the original firmware. When `ltchiptool` waits for the chip, cut the module's power for a second, or briefly touch the **CEN** pad to GND:
    ```
    ltchiptool -v flash read -d COM6 -t 180 bk7231n original.bin
    ```
@@ -125,6 +129,10 @@ The relay module also needs its 5 V supply. All grounds are joined.
 - **Strip type:** 3 wires (common +, cold –, warm –). Two-wire strips that reverse polarity need an H-bridge instead.
 - **Power supply:** the firmware keeps the total output at one channel's worth of current, so size the 12 V supply for one channel, plus the electronics and 20–30 % margin.
 - Set `cold_kelvin` and `warm_kelvin` at the top of the YAML to match the strip's label.
+
+<img src="images/relay-module.jpg" width="340" alt="5 V relay module SRD-05VDC-SL-C with its three screw terminals">
+
+*Relay terminals: 常开 = NO, 公共端 = COM, 常闭 = NC (not used).*
 
 ### Mains wiring
 
